@@ -1,29 +1,34 @@
 import os, sys, argparse, requests
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from dotenv import load_dotenv
 from collections import Counter
 from rich import print
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.columns import Columns
+from urllib.parse import quote
 
 console = Console()
 load_dotenv()
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
 BASE_URL = "https://api.github.com"
+MAX_DAYS = 30
+MAX_EVENT_PAGES = 3
 
 class CustomArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         print(Panel(
-            f"[bold red]Erro nos Argumentos:[/bold red]\n{message}\n\n"
+            f"[bold red]Erro nos Argumentos:[/bold red]\n{escape(message)}\n\n"
             "[dim]Use [bold cyan]--help[/bold cyan] para ver a lista de argumentos obrigatórios.[/dim]",
             title="[bold red]Parâmetro Ausente ou Inválido[/bold red]",
             border_style="red"
         ))
         sys.exit(2)
 
-def github_request(endpoint, params=None, token=None):
+def github_request(endpoint, params=None, token=None, ignore_not_found=False):
     url = f"{BASE_URL}{endpoint}"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -37,12 +42,15 @@ def github_request(endpoint, params=None, token=None):
         response = requests.get(url, headers=headers, params=params, timeout=10)
 
         if response.status_code == 404:
+            if ignore_not_found:
+                return {}
+
             print(Panel("[bold red]Erro 404:[/bold red] Usuário ou recurso não encontrado no GitHub.", border_style="red"))
             return None
 
-        elif response.status_code in (401, 403):
+        elif response.status_code in (401, 403, 429):
             print(Panel(
-                "[bold red]Erro de Autenticação/Limite (401/403):[/bold red]\n"
+                f"[bold red]Erro de Autenticação/Limite ({response.status_code}):[/bold red]\n"
                 "Token inválido ou limite de requisições à API excedido.",
                 border_style="red"
             ))
@@ -63,7 +71,7 @@ def github_request(endpoint, params=None, token=None):
         return None
 
     except requests.exceptions.RequestException as err:
-        print(Panel(f"[bold red]Falha de Rede:[/bold red] {err}", border_style="red"))
+        print(Panel(f"[bold red]Falha de Rede:[/bold red] {escape(str(err))}", border_style="red"))
         return None
 
 def fetch_user_events(username, days, token=None):
@@ -73,15 +81,15 @@ def fetch_user_events(username, days, token=None):
     page = 1
     per_page = 100
 
-    while True:
+    while page <= MAX_EVENT_PAGES:
         data = github_request(
-            f"/users/{username}/events", 
+            f"/users/{quote(username, safe='')}/events", 
             params={"page": page, "per_page": per_page}, 
             token=token
         )
 
-        if not data:
-            break
+        if data is None:
+            return None
 
         stop_pagination = False
 
@@ -108,13 +116,13 @@ def fetch_user_repos(username, token=None):
 
     while True:
         data = github_request(
-            f"/users/{username}/repos", 
+            f"/users/{quote(username, safe='')}/repos", 
             params={"page": page, "per_page": per_page, "type": "public"}, 
             token=token
         )
 
-        if not data:
-            break
+        if data is None:
+            return None
 
         repos.extend(data)
 
@@ -123,16 +131,47 @@ def fetch_user_repos(username, token=None):
 
         page += 1
 
-    languages = Counter()
-    for repo in repos:
-        lang = repo.get("language")
-        if lang:
-            languages[lang] += 1
+    return repos
 
-    return repos, languages
+def count_push_commits(event, token=None):
+    payload = event.get("payload", {})
+    before = payload.get("before", "")
+    head = payload.get("head", "")
 
-def calculate_event_stats(events):
+    if not before.strip("0"):
+        return 1
+
+    data = github_request(
+        f"/repos/{event['repo']['name']}/compare/{before}...{head}",
+        params={"page": 2, "per_page": 1},
+        token=token,
+        ignore_not_found=True
+    )
+
+    if data is None:
+        return None
+
+    return data.get("total_commits", 1)
+
+def count_commits(events, token=None):
+    pushes = [event for event in events if event.get("type") == "PushEvent"]
     total_commits = 0
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(count_push_commits, event, token) for event in pushes]
+
+        for future in futures:
+            commits = future.result()
+
+            if commits is None:
+                executor.shutdown(cancel_futures=True)
+                return None
+
+            total_commits += commits
+
+    return total_commits
+
+def calculate_event_stats(events, total_commits):
     prs_opened = 0
     prs_merged = 0
     issues_opened = 0
@@ -143,7 +182,7 @@ def calculate_event_stats(events):
         payload = event.get("payload", {})
 
         if event_type == "PushEvent":
-            total_commits += payload.get("size", 0)
+            continue
 
         elif event_type == "PullRequestEvent":
             action = payload.get("action")
@@ -151,7 +190,7 @@ def calculate_event_stats(events):
 
             if action == "opened":
                 prs_opened += 1
-            elif action == "closed" and pr_data.get("merged") is True:
+            elif action == "merged" or (action == "closed" and pr_data.get("merged") is True):
                 prs_merged += 1
 
         elif event_type == "IssuesEvent":
@@ -190,7 +229,8 @@ def get_busiest_day(events):
         created_at = event.get("created_at")
 
         if created_at:
-            date_str = created_at[:10]
+            local_date = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone()
+            date_str = local_date.strftime("%Y-%m-%d")
             day_counter[date_str] += 1
 
     busiest_date, count = day_counter.most_common(1)[0]
@@ -208,13 +248,15 @@ def aggregate_languages(repos):
 
     return lang_counter.most_common()
 
-def display_github_wrapped(username, days, repos, events):
+def display_github_wrapped(username, days, repos, events, total_commits):
+    username = escape(username)
+
     if not events:
         console.print(
             Panel(
                 f"[bold yellow]Nenhuma atividade encontrada![/bold yellow]\n\n"
                 f"O usuário [cyan]{username}[/cyan] não possui eventos registrados nos últimos [bold]{days} dias[/bold].\n"
-                f"[dim]Tente aumentar a janela de tempo usando a flag --days (ex: --days 90).[/dim]",
+                f"[dim]Tente aumentar a janela de tempo usando a flag --days (máximo: {MAX_DAYS}).[/dim]",
                 title="[bold yellow]Estado Vazio[/bold yellow]",
                 border_style="yellow",
                 expand=False
@@ -222,7 +264,7 @@ def display_github_wrapped(username, days, repos, events):
         )
         return
 
-    stats = calculate_event_stats(events)
+    stats = calculate_event_stats(events, total_commits)
     top_repos = get_top_repositories(events, top_n=5)
     busiest_date, busiest_count = get_busiest_day(events)
     languages = aggregate_languages(repos)
@@ -284,6 +326,9 @@ def positive_day(value):
 
         if int_value <= 0:
             raise argparse.ArgumentTypeError("O número de dias deve ser maior que zero!")
+
+        if int_value > MAX_DAYS:
+            raise argparse.ArgumentTypeError(f"O número de dias deve ser no máximo {MAX_DAYS}, o limite da API do GitHub!")
         
         return int_value
     
@@ -305,7 +350,7 @@ def main():
         "--days",
         type=positive_day,
         required=True,
-        help="Quantidade de dias (número inteiro)"
+        help=f"Quantidade de dias (de 1 a {MAX_DAYS})"
     )
 
     args = parser.parse_args()
@@ -322,19 +367,24 @@ def main():
         sys.exit(1)
 
     console.print(
-        f"\n[bold yellow]Coletando dados do GitHub para [cyan]{args.username}[/cyan] (últimos {args.days} dias)...[/bold yellow]\n"
+        f"\n[bold yellow]Coletando dados do GitHub para [cyan]{escape(args.username)}[/cyan] (últimos {args.days} dias)...[/bold yellow]\n"
     )
 
-    repos_data = fetch_user_repos(args.username, token=GITHUB_TOKEN)
-    events = fetch_user_events(args.username, args.days, token=GITHUB_TOKEN)
+    repos = fetch_user_repos(args.username, token=GITHUB_TOKEN)
+    events = None
+    total_commits = None
 
-    if repos_data is None or events is None:
+    if repos is not None:
+        events = fetch_user_events(args.username, args.days, token=GITHUB_TOKEN)
+
+    if events is not None:
+        total_commits = count_commits(events, token=GITHUB_TOKEN)
+
+    if total_commits is None:
         console.print("[bold red]Não foi possível gerar o relatório devido a um erro nas requisições.[/bold red]")
         sys.exit(1)
 
-    repos, _ = repos_data
-
-    display_github_wrapped(args.username, args.days, repos, events)
+    display_github_wrapped(args.username, args.days, repos, events, total_commits)
 
 if __name__ == "__main__":
     main()
